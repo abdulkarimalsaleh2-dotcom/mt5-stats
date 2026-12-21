@@ -1,0 +1,73 @@
+name: Update MT5 stats
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # كل 30 دقيقة (GitHub ممكن يأخّرها شوي)
+  workflow_dispatch:          # زر "Run workflow" للتشغيل اليدوي
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mt5-stats
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MetaTrader 5
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -OutFile mt5setup.exe
+          $p = Start-Process .\mt5setup.exe -ArgumentList "/auto" -PassThru
+          # استنى لحد ما يخلص التثبيت (أقصى شي 5 دقايق)
+          $deadline = (Get-Date).AddMinutes(5)
+          while (-not (Test-Path "C:\Program Files\MetaTrader 5\terminal64.exe") -and (Get-Date) -lt $deadline) { Start-Sleep 5 }
+          $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
+          Start-Sleep 5
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not (Test-Path "C:\Program Files\MetaTrader 5\terminal64.exe")) { throw "MT5 install failed" }
+
+      - name: Add broker server list
+        shell: pwsh
+        env:
+          SERVERS_KEY: ${{ secrets.SERVERS_KEY }}
+        run: |
+          if (-not (Test-Path servers.dat.enc) -or -not $env:SERVERS_KEY) { Write-Host "No server list, skipping"; exit 0 }
+          $all = [IO.File]::ReadAllBytes("servers.dat.enc")
+          $aes = [Security.Cryptography.Aes]::Create()
+          $aes.Key = [Convert]::FromBase64String($env:SERVERS_KEY)
+          $aes.IV = $all[0..15]
+          $plain = $aes.CreateDecryptor().TransformFinalBlock($all, 16, $all.Length - 16)
+          New-Item -ItemType Directory -Force "C:\Program Files\MetaTrader 5\Config" | Out-Null
+          [IO.File]::WriteAllBytes("C:\Program Files\MetaTrader 5\Config\servers.dat", $plain)
+
+      - name: Fetch stats
+        env:
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_INVESTOR_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          MT5_PATH: C:\Program Files\MetaTrader 5\terminal64.exe
+          MT5_PORTABLE: "1"
+          SERVER_TZ_OFFSET: ${{ vars.SERVER_TZ_OFFSET || '2' }}
+        run: |
+          pip install --quiet MetaTrader5
+          python fetch_stats.py
+
+      - name: Save stats.json
+        shell: pwsh
+        run: |
+          git config user.name "stats-bot"
+          git config user.email "stats-bot@users.noreply.github.com"
+          git add stats.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) { git commit -m "update stats"; git push; if ($LASTEXITCODE -ne 0) { exit 1 } } else { Write-Host "No change" }
+          exit 0

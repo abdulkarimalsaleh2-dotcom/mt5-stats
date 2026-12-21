@@ -1,6 +1,7 @@
 """
 يقرأ الصفقات المغلقة من MT5 ويكتب stats.json بهالشكل:
-{"wins": 75, "losses": 45, "today": 2, "at": "2026-12-21T09:50:00Z"}
+{"wins": 75, "losses": 45, "today": 2, "winrate": 63, "streak": 3, "streak_type": "win",
+ "today_pct": 1.25, "at": "2026-12-21T09:50:00Z"}
 
 ما بيكتب رقم الحساب ولا الرصيد ولا أي كلمة سر.
 
@@ -80,6 +81,8 @@ def main():
     connect()
     try:
         positions = closed_positions()
+        info = mt5.account_info()
+        balance = info.balance if info else 0.0  # بس للحساب، ما بينكتب بالملف
     finally:
         mt5.shutdown()
 
@@ -89,15 +92,40 @@ def main():
     wins = sum(1 for p, _ in positions if p > 0)
     losses = sum(1 for p, _ in positions if p < 0)
     # d.time هو وقت السيرفر مكتوب كأنه UTC
-    today = sum(
-        1 for _, t in positions
+    todays = [
+        p for p, t in positions
         if datetime.fromtimestamp(t, timezone.utc).date() == server_today
-    )
+    ]
+
+    # نسبة الربح من الصفقات الرابحة والخاسرة (بدون التعادل)
+    decided = wins + losses
+    winrate = round(wins * 100 / decided) if decided else 0
+
+    # السلسلة الحالية: كم ربح أو خسارة ورا بعض من آخر صفقة
+    streak, streak_type = 0, ""
+    for p, _ in sorted(positions, key=lambda x: x[1], reverse=True):
+        if p == 0:
+            continue
+        kind = "win" if p > 0 else "loss"
+        if not streak_type:
+            streak_type = kind
+        if kind != streak_type:
+            break
+        streak += 1
+
+    # ربح اليوم كنسبة من الرصيد ببداية اليوم (الرصيد نفسه ما بينكتب)
+    today_net = sum(todays)
+    start_balance = balance - today_net
+    today_pct = round(today_net * 100 / start_balance, 2) if start_balance > 0 else 0.0
 
     stats = {
         "wins": wins,
         "losses": losses,
-        "today": today,
+        "today": len(todays),
+        "winrate": winrate,
+        "streak": streak,
+        "streak_type": streak_type,
+        "today_pct": today_pct,
         "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     out = env("OUT_FILE", "stats.json")
